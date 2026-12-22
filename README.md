@@ -418,11 +418,34 @@ docker run --rm -i -e MENCORO_API_KEY=mcp_pat_your_token ghcr.io/mencoro/mencoro
 ### What it actually does
 
 It splices your client's stdio transport onto a Streamable HTTP transport and forwards every
-JSON-RPC frame verbatim, in both directions. The only frame it looks inside is the handshake —
-enough to echo the negotiated protocol version back upstream and to rebuild the session if the
-server evicts it, which a deploy or a scale-down will do. It knows no other method, so it cannot
-drift from the server: tools, prompts, resources, completions, progress notifications and
-anything added later all pass straight through.
+JSON-RPC frame verbatim, in both directions. It reads three things: the handshake, enough to echo
+the negotiated protocol version back upstream and to rebuild the session if the server evicts it,
+which a deploy or a scale-down will do; each request's id; and the client's
+`notifications/cancelled`, which it forwards all the same. The ids let it withdraw a request the
+client cancels and answer one the server keeps rate limiting, the one frame it writes itself (see
+[Rate limits](#rate-limits)). It knows no other method, so it cannot drift from the server: tools,
+prompts, resources, completions, progress notifications and anything added later all pass straight
+through.
+
+### Rate limits
+
+When the Mencoro API answers HTTP 429, the bridge, and the uncredentialed `get_mencoro_guide`
+call, wait and retry the request when the wait fits the budget below. The API's limits run on
+15-minute windows and its `Retry-After` counts down to the end of the window, so most refusals ask
+for more than the 30-second budget and fail at once; the retry covers a window about to roll over
+and a 429 that carries no `Retry-After`.
+
+| | |
+|---|---|
+| Delay | What the response's `Retry-After` asks, in seconds or as an HTTP date. Without one, an exponential backoff of 1, 2, 4 and 4 seconds, each shortened at random to between half and all of it, so clients sharing an address do not retry in step. |
+| Attempts | At most 5 sends of one request, the first included. |
+| Total wait | At most 30 seconds per request. A `Retry-After` beyond what remains is not waited out. |
+| Giving up | The client's request is answered with JSON-RPC error `-32090`, a message saying how many attempts were made, and `data` holding `status: 429` and, when the server gave one, `retryAfterSeconds`. The bridge keeps serving. Without a credential, `get_mencoro_guide` returns a tool error saying the same. |
+
+Retrying is safe for every request, changes included: the API refuses with 429 before a request
+runs, so a refused call has done nothing. A request the client cancels while it waits, with
+`notifications/cancelled` as MCP clients send on their own timeout, is never sent again and gets no
+answer. The session `DELETE` sent at exit is not retried, so a 429 never holds the process open.
 
 ### Without a credential
 
@@ -447,7 +470,7 @@ pull request here would notice it drifting.
 | Batches | Tools that act on tracked queries or clusters by id take at most 100 per call (500 for `start_auto_clustering`); each tool's input schema states its limits. |
 | Retention | Up to 16 months of history; dates outside the window are rejected. |
 | Transport | Streamable HTTP. |
-| Rate limiting | Repeatedly presenting an invalid credential is rate limited per IP. |
+| Rate limiting | Per IP, over 15-minute windows: 10 failed authentications, after which every request from that address is refused until the window ends, valid credentials included; and 120 requests to the anonymous endpoint behind `get_mencoro_guide`. The bridge retries a 429 within the limits in [Rate limits](#rate-limits). |
 | Result size | Large result sets are paginated; ask for a narrower window or a coarser granularity if a client truncates. |
 
 ## Repository contents

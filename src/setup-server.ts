@@ -7,6 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 
 import { CATALOG, promptArgumentsSchema } from './catalog.ts';
 import { DEFAULT_MCP_URL, TOKEN_ENV_VAR } from './config.ts';
+import { withRateLimitRetry } from './rate-limit.ts';
 import { PACKAGE_VERSION } from './version.ts';
 
 export const SETUP_TOOL_NAME = 'mencoro_setup';
@@ -25,7 +26,7 @@ const callPublicTool = async (url: URL, name: string, args: Record<string, unkno
   const client = new Client({ name: 'mencoro-mcp-bridge', version: PACKAGE_VERSION });
 
   try {
-    await client.connect(new StreamableHTTPClientTransport(endpoint));
+    await client.connect(new StreamableHTTPClientTransport(endpoint, { fetch: withRateLimitRetry()(fetch) }));
 
     return (await client.callTool({ name, arguments: args })) as CallToolResult;
   } catch (error) {
