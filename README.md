@@ -424,6 +424,21 @@ server evicts it, which a deploy or a scale-down will do. It knows no other meth
 drift from the server: tools, prompts, resources, completions, progress notifications and
 anything added later all pass straight through.
 
+### Rate limits
+
+When the Mencoro API answers HTTP 429, the bridge, and the uncredentialed `get_mencoro_guide`
+call, retry the request instead of failing it:
+
+| | |
+|---|---|
+| Delay | What the response's `Retry-After` asks, in seconds or as an HTTP date. Without one, an exponential backoff of 1, 2, 4 and 4 seconds, each shortened at random to between half and all of it, so clients sharing an address do not retry in step. |
+| Attempts | At most 5 sends of one request, the first included. |
+| Total wait | At most 30 seconds per request. A `Retry-After` beyond what remains is not waited out. |
+| Giving up | The client's request is answered with JSON-RPC error `-32000`, a message saying how many attempts were made, and `data` holding `status: 429` and, when the server gave one, `retryAfterSeconds`. The bridge keeps serving. Without a credential, `get_mencoro_guide` returns a tool error saying the same. |
+
+Retrying is safe for every request, changes included: the API refuses with 429 before a request
+runs, so a refused call has done nothing.
+
 ### Without a credential
 
 The bridge starts anyway, serving [`catalog.json`](catalog.json) — a committed copy of what the
@@ -447,7 +462,7 @@ pull request here would notice it drifting.
 | Batches | Tools that act on tracked queries or clusters by id take at most 100 per call (500 for `start_auto_clustering`); each tool's input schema states its limits. |
 | Retention | Up to 16 months of history; dates outside the window are rejected. |
 | Transport | Streamable HTTP. |
-| Rate limiting | Repeatedly presenting an invalid credential is rate limited per IP. |
+| Rate limiting | Repeatedly presenting an invalid credential is rate limited per IP, and so is the anonymous endpoint behind `get_mencoro_guide`. The bridge retries a 429 within the limits in [Rate limits](#rate-limits). |
 | Result size | Large result sets are paginated; ask for a narrower window or a coarser granularity if a client truncates. |
 
 ## Repository contents

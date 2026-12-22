@@ -7,12 +7,14 @@ import {
   isInitializeRequest,
   isJSONRPCRequest,
   isJSONRPCResultResponse,
+  type JSONRPCErrorResponse,
   type JSONRPCMessage,
   type JSONRPCRequest,
 } from '@modelcontextprotocol/client';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 
 import { log } from './log.ts';
+import { RateLimitedError, withRateLimitRetry, type RateLimitPolicy } from './rate-limit.ts';
 import { USER_AGENT } from './version.ts';
 
 /**
@@ -22,12 +24,21 @@ import { USER_AGENT } from './version.ts';
  */
 const REPLAY_ID_PREFIX = 'mencoro-mcp/reinitialize/';
 
+/**
+ * JSON-RPC code of the error this bridge answers a request with once the
+ * upstream has rate limited it past the retry policy: the first of the range
+ * JSON-RPC 2.0 reserves for implementation-defined server errors.
+ */
+export const RATE_LIMITED_ERROR_CODE = -32000;
+
 export interface BridgeOptions {
   readonly url: URL;
   readonly headers: Readonly<Record<string, string>>;
   /** Injectable for tests; defaults to the process streams. */
   readonly stdin?: Readable;
   readonly stdout?: Writable;
+  /** Injectable for tests; defaults to `RATE_LIMIT_POLICY`. */
+  readonly rateLimit?: RateLimitPolicy;
   /** Called once when the bridge can no longer serve the host. */
   readonly onClose?: () => void;
 }
@@ -70,6 +81,7 @@ export const startBridge = async (options: BridgeOptions): Promise<Bridge> => {
   function createRemote(): StreamableHTTPClientTransport {
     const transport = new StreamableHTTPClientTransport(options.url, {
       requestInit: { headers: { ...options.headers, 'User-Agent': USER_AGENT } },
+      fetch: withRateLimitRetry(options.rateLimit)(fetch),
     });
 
     transport.onmessage = (message) => {
@@ -146,6 +158,36 @@ export const startBridge = async (options: BridgeOptions): Promise<Bridge> => {
     log('mencoro-mcp: upstream session expired; reconnected transparently.');
   }
 
+  /**
+   * Answers a rate-limited request on the upstream's behalf, so the host learns
+   * why it failed instead of waiting for its own timeout. Notifications and the
+   * host's responses have nobody to answer, so they are only logged.
+   */
+  async function reportRateLimit(message: JSONRPCMessage, error: RateLimitedError): Promise<void> {
+    log(`mencoro-mcp: ${error.message}`);
+
+    if (!isJSONRPCRequest(message)) {
+      return;
+    }
+
+    const response: JSONRPCErrorResponse = {
+      jsonrpc: '2.0',
+      id: message.id,
+      error: {
+        code: RATE_LIMITED_ERROR_CODE,
+        message: `mencoro-mcp: ${error.message}`,
+        data: {
+          status: 429,
+          ...(error.retryAfterMs === undefined ? {} : { retryAfterSeconds: Math.ceil(error.retryAfterMs / 1_000) }),
+        },
+      },
+    };
+
+    await local.send(response).catch((sendError: unknown) => {
+      log(`mencoro-mcp: could not write to the host: ${describe(sendError)}`);
+    });
+  }
+
   async function forward(message: JSONRPCMessage, allowRetry = true): Promise<void> {
     try {
       await remote.send(message);
@@ -159,16 +201,29 @@ export const startBridge = async (options: BridgeOptions): Promise<Bridge> => {
         return;
       }
 
+      if (error instanceof RateLimitedError) {
+        await reportRateLimit(message, error);
+        return;
+      }
+
       if (allowRetry && isSessionExpired(error)) {
         try {
           await reestablish();
-          await forward(message, false);
-          return;
         } catch (retryError: unknown) {
+          // A rate-limited replay leaves the bridge usable: the next request
+          // finds no session and triggers another replay.
+          if (retryError instanceof RateLimitedError) {
+            await reportRateLimit(message, retryError);
+            return;
+          }
+
           log(`mencoro-mcp: could not re-establish the upstream session: ${describe(retryError)}`);
           await shutdown();
           return;
         }
+
+        await forward(message, false);
+        return;
       }
 
       log(`mencoro-mcp: could not reach ${options.url.href}: ${describe(error)}`);

@@ -77,8 +77,16 @@ export interface FakeUpstreamOptions {
   readonly tools?: readonly { name: string; description: string }[];
   /** Prompts returned by `prompts/list`. */
   readonly prompts?: readonly { name: string; title: string }[];
-  /** Status returned instead of a result, once, on the nth request (1-based). */
-  readonly failOnRequest?: { readonly index: number; readonly status: number };
+  /**
+   * Status, and headers, returned instead of a result from the nth request
+   * (1-based), for `times` consecutive requests (once by default).
+   */
+  readonly failOnRequest?: {
+    readonly index: number;
+    readonly status: number;
+    readonly times?: number;
+    readonly headers?: Readonly<Record<string, string>>;
+  };
 }
 
 export interface FakeUpstream {
@@ -143,9 +151,15 @@ export const startFakeUpstream = async (options: FakeUpstreamOptions = {}): Prom
 
       requestCount += 1;
 
-      if (options.failOnRequest !== undefined && options.failOnRequest.index === requestCount) {
+      const failure = options.failOnRequest;
+
+      if (
+        failure !== undefined &&
+        requestCount >= failure.index &&
+        requestCount < failure.index + (failure.times ?? 1)
+      ) {
         response
-          .writeHead(options.failOnRequest.status, { 'content-type': 'application/json' })
+          .writeHead(failure.status, { 'content-type': 'application/json', ...failure.headers })
           .end(JSON.stringify({ error: 'session not found' }));
 
         return;
