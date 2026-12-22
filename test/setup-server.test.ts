@@ -233,6 +233,31 @@ describe('the public guide without a credential', () => {
     assert.ok(upstream.requests.every((sent) => sent.authorization === undefined), 'no credential may be sent');
   });
 
+  it('answers the guide with a tool error once the public endpoint has rate limited it past the policy', async () => {
+    // Request 2, the tools/call, is answered 429 with a Retry-After past the 30-second budget.
+    const upstream = await startFakeUpstream({
+      failOnRequest: { index: 2, status: 429, headers: { 'retry-after': '120' } },
+    });
+
+    after(async () => {
+      await upstream.close();
+    });
+
+    const { stdio } = await handshake(upstream.url);
+    const called = await request(stdio, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'get_mencoro_guide', arguments: { topic: 'faq' } },
+    });
+
+    const result = called.result as { content: { type: string; text: string }[]; isError?: boolean };
+
+    assert.equal(result.isError, true);
+    assert.match(result.content[0]?.text ?? '', /429/);
+    assert.equal(upstream.requests.filter((sent) => sent.method === 'tools/call').length, 1);
+  });
+
   it('still refuses every other tool without a credential', async () => {
     const upstream = await startFakeUpstream();
 

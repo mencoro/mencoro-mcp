@@ -96,7 +96,8 @@ const backoffDelay = (policy: RateLimitPolicy, retry: number, random: number): n
  * Fetch middleware for the Streamable HTTP transport: a 429 is retried after
  * the server's Retry-After, or after a jittered backoff when it gives none,
  * until the policy's attempts or total wait run out; then the call fails with
- * {@link RateLimitedError}. Any other response passes through untouched.
+ * {@link RateLimitedError}. Any other response, and any DELETE, passes
+ * through untouched. An abort of the request's signal ends a wait at once.
  *
  * Retrying any request, tool calls that change data included, is safe because
  * the hosted server answers 429 only before the MCP handler runs: its per-IP
@@ -109,6 +110,12 @@ export const withRateLimitRetry =
   (policy: RateLimitPolicy = RATE_LIMIT_POLICY, clock: RateLimitClock = systemClock): Middleware =>
   (next) =>
   async (url, init) => {
+    // The session DELETE at shutdown is best effort: waiting out a 429 would
+    // only hold the process open.
+    if (init?.method === 'DELETE') {
+      return next(url, init);
+    }
+
     const resendable = init?.body === undefined || init.body === null || typeof init.body === 'string';
     let waitedMs = 0;
 

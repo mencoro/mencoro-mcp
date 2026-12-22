@@ -12,16 +12,22 @@ import {
 
 const NOW = Date.parse('2026-12-22T10:00:00Z');
 
-/** A clock that records every wait instead of sleeping. */
-const fakeClock = (random = 0.5): RateLimitClock & { readonly sleeps: number[] } => {
+/**
+ * A clock that records every wait instead of sleeping. A wait fails, as the
+ * system clock's does, when its signal is aborted by the time it would end;
+ * `onSleep` runs as each wait begins.
+ */
+const fakeClock = (random = 0.5, onSleep?: () => void): RateLimitClock & { readonly sleeps: number[] } => {
   const sleeps: number[] = [];
 
   return {
     sleeps,
     now: () => NOW,
     random: () => random,
-    sleep: async (ms) => {
+    sleep: async (ms, signal) => {
       sleeps.push(ms);
+      onSleep?.();
+      signal?.throwIfAborted();
     },
   };
 };
@@ -121,6 +127,38 @@ describe('withRateLimitRetry', () => {
     );
 
     assert.deepEqual(clock.sleeps, []);
+  });
+
+  it('stops waiting, and sends nothing more, when the request is aborted during a wait', async () => {
+    const controller = new AbortController();
+    const clock = fakeClock(0.5, () => {
+      controller.abort();
+    });
+    const upstream = scriptedFetch([tooManyRequests('10'), new Response('{}', { status: 200 })]);
+
+    await assert.rejects(
+      withRateLimitRetry(RATE_LIMIT_POLICY, clock)(upstream.fetch)('https://api.test/mcp', {
+        ...init,
+        signal: controller.signal,
+      }),
+      { name: 'AbortError' }
+    );
+
+    assert.deepEqual(clock.sleeps, [10_000]);
+    assert.equal(upstream.bodies.length, 1);
+  });
+
+  it('passes a DELETE straight through instead of waiting out its 429', async () => {
+    const clock = fakeClock();
+    const upstream = scriptedFetch([tooManyRequests('1'), new Response(null, { status: 200 })]);
+
+    const response = await withRateLimitRetry(RATE_LIMIT_POLICY, clock)(upstream.fetch)('https://api.test/mcp', {
+      method: 'DELETE',
+    });
+
+    assert.equal(response.status, 429);
+    assert.deepEqual(clock.sleeps, []);
+    assert.equal(upstream.bodies.length, 1);
   });
 });
 

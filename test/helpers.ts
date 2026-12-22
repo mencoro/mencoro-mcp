@@ -72,21 +72,24 @@ export class StdioPair {
   }
 }
 
+/**
+ * Status, and headers, returned instead of a result from the nth request
+ * (1-based), for `times` consecutive requests (once by default).
+ */
+export interface FailOnRequest {
+  readonly index: number;
+  readonly status: number;
+  readonly times?: number;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
 export interface FakeUpstreamOptions {
   /** Tools returned by `tools/list`. */
   readonly tools?: readonly { name: string; description: string }[];
   /** Prompts returned by `prompts/list`. */
   readonly prompts?: readonly { name: string; title: string }[];
-  /**
-   * Status, and headers, returned instead of a result from the nth request
-   * (1-based), for `times` consecutive requests (once by default).
-   */
-  readonly failOnRequest?: {
-    readonly index: number;
-    readonly status: number;
-    readonly times?: number;
-    readonly headers?: Readonly<Record<string, string>>;
-  };
+  /** One failure window, or several. */
+  readonly failOnRequest?: FailOnRequest | readonly FailOnRequest[];
 }
 
 export interface FakeUpstream {
@@ -151,13 +154,11 @@ export const startFakeUpstream = async (options: FakeUpstreamOptions = {}): Prom
 
       requestCount += 1;
 
-      const failure = options.failOnRequest;
+      const failure = [options.failOnRequest ?? []]
+        .flat()
+        .find(({ index, times = 1 }) => requestCount >= index && requestCount < index + times);
 
-      if (
-        failure !== undefined &&
-        requestCount >= failure.index &&
-        requestCount < failure.index + (failure.times ?? 1)
-      ) {
+      if (failure !== undefined) {
         response
           .writeHead(failure.status, { 'content-type': 'application/json', ...failure.headers })
           .end(JSON.stringify({ error: 'session not found' }));
@@ -231,4 +232,17 @@ export const startFakeUpstream = async (options: FakeUpstreamOptions = {}): Prom
       await once(server, 'close');
     },
   };
+};
+
+/** Resolves once `condition` holds, checking every 10 ms. */
+export const waitFor = async (condition: () => boolean, timeoutMs = 5_000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+
+  while (!condition()) {
+    if (Date.now() > deadline) {
+      throw new Error('timed out waiting for a condition');
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 };
